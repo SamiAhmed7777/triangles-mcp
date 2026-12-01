@@ -273,6 +273,17 @@ def tool_get_transaction(a):
     val2, err2 = _try("gettransaction", [txid], kind="wallet")
     if val2 is not None:
         return {"txid": txid, "source": "gettransaction", "transaction": val2}
+    # a freshly sent transaction lives in the MEMPOOL until a block takes it,
+    # and this node's getrawtransaction does not consult the mempool — an
+    # agent checking its own send must see "pending", never "not found"
+    pool, _ = _try("getrawmempool")
+    if isinstance(pool, list) and txid in pool:
+        return {
+            "txid": txid,
+            "status": "pending in mempool",
+            "confirmed": False,
+            "note": "the node holds this transaction and will mine/relay it; it has no block yet",
+        }
     raise RpcError("not found: %s (%s / %s)" % (txid, err, err2))
 
 
@@ -383,7 +394,12 @@ def tool_send_to_address(a):
             "wallet_balance_tri": bal,
             "note": "dry run — nothing was sent; drop preview to broadcast",
         }
-    params = [addr, amount, comment, comment_to, subtract]
+    # this node's sendtoaddress parses the amount as a JSON NUMBER (as_f64);
+    # a string is refused with "expected amount parameter". Six decimals are
+    # exactly representable at these magnitudes, so the round-trip is lossless.
+    params = [addr, float(amount)]
+    if subtract:
+        params.append("subtractfeefromamount")
     return {"sent": True, "txid": rpc("sendtoaddress", params, kind="wallet")}
 
 
@@ -399,7 +415,8 @@ def tool_send_many(a):
             "would_send": norm,
             "note": "dry run — nothing was sent; drop preview to broadcast",
         }
-    return {"sent": True, "txid": rpc("sendmany", ["", norm, 1, comment], kind="wallet")}
+    numeric = {addr: float(amt) for addr, amt in norm.items()}
+    return {"sent": True, "txid": rpc("sendmany", ["", numeric], kind="wallet")}
 
 
 def tool_send_raw_transaction(a):
