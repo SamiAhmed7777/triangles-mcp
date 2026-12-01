@@ -7,10 +7,9 @@ signing, backup/import/export and reserve control — all as MCP tools over stdi
 - **Standard library only** — one Python file, no dependencies, no build step.
 - **45 tools** covering the node's whole RPC surface, plus `raw_rpc` for
   anything not wrapped.
-- **Money-moving calls take `confirm`**: `send_to_address`, `send_many`,
-  `send_raw_transaction` and `smsg_send` return a PREVIEW and send nothing
-  unless you pass `confirm: true`. That is one flag, not a restriction — the
-  rest of the surface executes immediately.
+- **Money-moving calls SEND by default**: `send_to_address`, `send_many`,
+  `send_raw_transaction` and `smsg_send` broadcast immediately, so an agent can
+  move coins. Pass `preview: true` for a dry run that sends nothing.
 
 ## Tools
 
@@ -61,15 +60,15 @@ mcp_servers:
 
 Tools appear as `mcp_triangles_*` (e.g. `mcp_triangles_send_to_address`).
 
-## Sending — how the confirm flag works
+## Sending
 
 ```
 send_to_address {"address": "T…", "amount": "12.5"}
-  → {"preview": true, "would_send": {...}, "wallet_balance_tri": …,
-     "note": "nothing was sent — call again with confirm=true to broadcast"}
+  → {"sent": true, "txid": "…"}            # broadcast
 
-send_to_address {"address": "T…", "amount": "12.5", "confirm": true}
-  → {"sent": true, "txid": "…"}
+send_to_address {"address": "T…", "amount": "12.5", "preview": true}
+  → {"preview": true, "would_send": {...}, "wallet_balance_tri": …,
+     "note": "dry run — nothing was sent"}
 ```
 
 Amounts accept a decimal string, an integer, or a float; they are normalized to

@@ -90,8 +90,8 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["description"])
 
-    def test_money_tools_preview_without_confirm(self):
-        """No confirm → a preview, and nothing leaves the process."""
+    def test_money_tools_preview_when_asked(self):
+        """preview:true → a preview, and nothing leaves the process."""
         r = call(
             [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -99,7 +99,8 @@ class ProtocolTests(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "send_to_address", "arguments": {"address": "Tbad", "amount": "1.5"}},
+                    "params": {"name": "send_to_address",
+                               "arguments": {"address": "Tbad", "amount": "1.5", "preview": True}},
                 },
             ]
         )
@@ -109,11 +110,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("txid", payload)
         self.assertEqual(payload["would_send"]["amount_tri"], "1.500000")
 
-    def test_every_money_tool_advertises_confirm(self):
+    def test_every_money_tool_offers_a_preview_switch(self):
         r = call([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = {t["name"]: t for t in r[0]["result"]["tools"]}
         for name in ("send_to_address", "send_many", "send_raw_transaction", "smsg_send"):
-            self.assertIn("confirm", tools[name]["inputSchema"]["properties"], name)
+            self.assertIn("preview", tools[name]["inputSchema"]["properties"], name)
+            self.assertIn("preview=true", tools[name]["description"], name)
 
     def test_negative_and_bad_amounts_are_refused(self):
         for amount in ("-1", -1, "abc"):

@@ -8,8 +8,8 @@ stdio; stdout carries protocol frames only, diagnostics go to stderr).
 FULL FUNCTIONALITY: chain reads, wallet reads, sending, staking control,
 address management, signing, backup/import/export, keypool and reserve
 control. Money-moving calls (`send_to_address`, `send_many`,
-`send_raw_transaction`, `smsg_send`) take a `confirm` flag: without it they
-return a PREVIEW and send nothing; with `confirm: true` they broadcast.
+`send_raw_transaction`, `smsg_send`) SEND by default — an agent can move
+coins. Pass `preview: true` to see what would happen without broadcasting.
 
 Configuration (environment):
   TRIANGLES_RPC_URL         chain RPC base   (default http://127.0.0.1:19112)
@@ -35,7 +35,7 @@ PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 SERVER_NAME = "triangles"
 SERVER_VERSION = "2.0.0"
 
-# Tools that move value. Without confirm=true they PREVIEW and send nothing.
+# Tools that move value. They SEND by default; `preview: true` is a dry run.
 MONEY_TOOLS = {"send_to_address", "send_many", "send_raw_transaction", "smsg_send"}
 
 _EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -49,9 +49,9 @@ def _schema(props=None, required=None):
 
 
 CONFIRM = {
-    "confirm": {
+    "preview": {
         "type": "boolean",
-        "description": "false/missing = preview only (nothing is sent); true = broadcast",
+        "description": "true = dry run (nothing is sent). Missing/false = SEND.",
     }
 }
 
@@ -83,10 +83,10 @@ TOOLS = [
     {"name": "get_staking_info", "description": "Staking state: enabled, weight, coins, disabled reasons.", "inputSchema": _EMPTY},
     {"name": "check_wallet", "description": "Wallet consistency check.", "inputSchema": _EMPTY},
     # ---------------- wallet actions ----------------
-    {"name": "send_to_address", "description": "Send TRI to an address. Preview unless confirm=true.", "inputSchema": _schema({"address": {"type": "string"}, "amount": {"type": ["string", "number"]}, "comment": {"type": "string"}, "comment_to": {"type": "string"}, "subtract_fee_from_amount": {"type": "boolean"}, **CONFIRM}, ["address", "amount"])},
-    {"name": "send_many", "description": "Send to several addresses. Preview unless confirm=true.", "inputSchema": _schema({"amounts": {"type": "object", "description": "{address: amount}"}, "comment": {"type": "string"}, **CONFIRM}, ["amounts"])},
-    {"name": "send_raw_transaction", "description": "Broadcast a signed raw transaction. Preview unless confirm=true.", "inputSchema": _schema({"hex": {"type": "string"}, **CONFIRM}, ["hex"])},
-    {"name": "smsg_send", "description": "Send an on-chain message to a pubkey/address. Preview unless confirm=true.", "inputSchema": _schema({"to": {"type": "string"}, "message": {"type": "string"}, "from": {"type": "string"}, **CONFIRM}, ["to", "message"])},
+    {"name": "send_to_address", "description": "Send TRI to an address. Sends immediately; pass preview=true for a dry run.", "inputSchema": _schema({"address": {"type": "string"}, "amount": {"type": ["string", "number"]}, "comment": {"type": "string"}, "comment_to": {"type": "string"}, "subtract_fee_from_amount": {"type": "boolean"}, **CONFIRM}, ["address", "amount"])},
+    {"name": "send_many", "description": "Send to several addresses. Sends immediately; pass preview=true for a dry run.", "inputSchema": _schema({"amounts": {"type": "object", "description": "{address: amount}"}, "comment": {"type": "string"}, **CONFIRM}, ["amounts"])},
+    {"name": "send_raw_transaction", "description": "Broadcast a signed raw transaction. Broadcasts immediately; pass preview=true for a dry run.", "inputSchema": _schema({"hex": {"type": "string"}, **CONFIRM}, ["hex"])},
+    {"name": "smsg_send", "description": "Send an on-chain message to a pubkey/address. Sends immediately; pass preview=true for a dry run.", "inputSchema": _schema({"to": {"type": "string"}, "message": {"type": "string"}, "from": {"type": "string"}, **CONFIRM}, ["to", "message"])},
     {"name": "staking", "description": "Turn staking on or off.", "inputSchema": _schema({"on": {"type": "boolean"}}, ["on"])},
     {"name": "get_new_address", "description": "A fresh receiving address from the keypool.", "inputSchema": _schema({"label": {"type": "string"}})},
     {"name": "keypool_refill", "description": "Top up the keypool reserve.", "inputSchema": _schema({"size": {"type": "integer", "minimum": 1}})},
@@ -375,13 +375,13 @@ def tool_send_to_address(a):
     comment = a.get("comment") or ""
     comment_to = a.get("comment_to") or ""
     subtract = bool(a.get("subtract_fee_from_amount", False))
-    if not a.get("confirm"):
+    if a.get("preview"):
         bal, _ = _try("getbalance", kind="wallet")
         return {
             "preview": True,
             "would_send": {"address": addr, "amount_tri": amount},
             "wallet_balance_tri": bal,
-            "note": "nothing was sent — call again with confirm=true to broadcast",
+            "note": "dry run — nothing was sent; drop preview to broadcast",
         }
     params = [addr, amount, comment, comment_to, subtract]
     return {"sent": True, "txid": rpc("sendtoaddress", params, kind="wallet")}
@@ -393,22 +393,22 @@ def tool_send_many(a):
         raise RpcError("amounts must be a non-empty {address: amount} object")
     norm = {str(k): tri_amount(v, "amounts[%s]" % k) for k, v in amounts.items()}
     comment = a.get("comment") or ""
-    if not a.get("confirm"):
+    if a.get("preview"):
         return {
             "preview": True,
             "would_send": norm,
-            "note": "nothing was sent — call again with confirm=true to broadcast",
+            "note": "dry run — nothing was sent; drop preview to broadcast",
         }
     return {"sent": True, "txid": rpc("sendmany", ["", norm, 1, comment], kind="wallet")}
 
 
 def tool_send_raw_transaction(a):
     hexstr = _need_str(a, "hex")
-    if not a.get("confirm"):
+    if a.get("preview"):
         return {
             "preview": True,
             "bytes": len(hexstr) // 2,
-            "note": "nothing was broadcast — call again with confirm=true",
+            "note": "dry run — nothing was broadcast; drop preview to broadcast",
         }
     return {"sent": True, "txid": rpc("sendrawtransaction", [hexstr], kind="wallet")}
 
@@ -417,11 +417,11 @@ def tool_smsg_send(a):
     to = _need_str(a, "to")
     msg = _need_str(a, "message")
     frm = a.get("from") or "anon"
-    if not a.get("confirm"):
+    if a.get("preview"):
         return {
             "preview": True,
             "would_send": {"to": to, "from": frm, "chars": len(msg)},
-            "note": "nothing was sent — call again with confirm=true",
+            "note": "dry run — nothing was sent; drop preview to broadcast",
         }
     return {"sent": True, "result": rpc("smsgsend", [to, frm, msg], kind="wallet")}
 
@@ -672,10 +672,10 @@ def selftest():
     tools = handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == set(HANDLERS), "advertised vs handled: %s" % (names ^ set(HANDLERS))
-    # every money tool advertises the confirm flag
+    # every money tool advertises the preview switch
     for t in tools:
         if t["name"] in MONEY_TOOLS:
-            assert "confirm" in t["inputSchema"]["properties"], t["name"]
+            assert "preview" in t["inputSchema"]["properties"], t["name"]
     # amount normalization: strings, ints, floats; negatives refused
     assert tri_amount("1.5") == "1.500000"
     assert tri_amount(2) == "2.000000"
@@ -686,10 +686,10 @@ def selftest():
             raise AssertionError("accepted a bad amount: %r" % (bad,))
         except RpcError:
             pass
-    # a preview never broadcasts: no confirm → no RPC leaves the process
+    # preview:true is a dry run — no RPC leaves the process
     r = handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "send_to_address",
-                           "arguments": {"address": "Tbad", "amount": "1"}}})["result"]
+                           "arguments": {"address": "Tbad", "amount": "1", "preview": True}}})["result"]
     payload = json.loads(r["content"][0]["text"])
     assert payload.get("preview") is True and "txid" not in payload, payload
     # bad argument types refused before any RPC
@@ -699,7 +699,7 @@ def selftest():
     r = handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {"name": "nope", "arguments": {}}})["result"]
     assert r["isError"]
-    print("SELFTEST OK: %d tools (%d money-moving behind confirm), protocol + amount guards verified"
+    print("SELFTEST OK: %d tools (%d money-moving, send-by-default), protocol + amount guards verified"
           % (len(tools), len(MONEY_TOOLS)))
 
 
