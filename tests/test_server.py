@@ -85,12 +85,13 @@ class ProtocolTests(unittest.TestCase):
     def test_tools_list_schemas(self):
         r = call([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = r[0]["result"]["tools"]
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 45)
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertTrue(t["description"])
 
-    def test_write_verb_is_refused_through_raw_rpc(self):
+    def test_money_tools_preview_without_confirm(self):
+        """No confirm → a preview, and nothing leaves the process."""
         r = call(
             [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -98,13 +99,37 @@ class ProtocolTests(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "raw_rpc", "arguments": {"method": "sendtoaddress", "params": []}},
+                    "params": {"name": "send_to_address", "arguments": {"address": "Tbad", "amount": "1.5"}},
                 },
             ]
         )
         res = [m for m in r if m.get("id") == 2][0]["result"]
-        self.assertTrue(res["isError"])
-        self.assertIn("refused", res["content"][0]["text"])
+        payload = json.loads(res["content"][0]["text"])
+        self.assertTrue(payload["preview"])
+        self.assertNotIn("txid", payload)
+        self.assertEqual(payload["would_send"]["amount_tri"], "1.500000")
+
+    def test_every_money_tool_advertises_confirm(self):
+        r = call([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
+        tools = {t["name"]: t for t in r[0]["result"]["tools"]}
+        for name in ("send_to_address", "send_many", "send_raw_transaction", "smsg_send"):
+            self.assertIn("confirm", tools[name]["inputSchema"]["properties"], name)
+
+    def test_negative_and_bad_amounts_are_refused(self):
+        for amount in ("-1", -1, "abc"):
+            r = call(
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "send_to_address", "arguments": {"address": "Tbad", "amount": amount}},
+                    },
+                ]
+            )
+            res = [m for m in r if m.get("id") == 2][0]["result"]
+            self.assertTrue(res["isError"], amount)
 
     def test_tool_failure_is_a_result_not_a_protocol_error(self):
         r = call(

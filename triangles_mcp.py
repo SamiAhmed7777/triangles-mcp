@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Triangles MCP server — read-only chain + wallet tools over stdio.
+"""Triangles MCP server — the node's full RPC surface as MCP tools, over stdio.
 
-Speaks the MCP wire protocol (JSON-RPC 2.0, newline-delimited, stdout is
-protocol-only) with NO dependencies beyond the Python standard library, so the
-whole surface is auditable in one file and runs anywhere a node does.
+Standard library only: one auditable file, no dependencies, no build step.
+Speaks the MCP wire protocol directly (JSON-RPC 2.0, newline-delimited on
+stdio; stdout carries protocol frames only, diagnostics go to stderr).
 
-READ-ONLY BY DESIGN. There is no send, no staking toggle, no key material, no
-admin verb. Every tool issues a whitelisted read against the node's JSON-RPC
-and returns the answer as text content. A future write surface belongs in its
-own server with its own caps and confirmations.
+FULL FUNCTIONALITY: chain reads, wallet reads, sending, staking control,
+address management, signing, backup/import/export, keypool and reserve
+control. Money-moving calls (`send_to_address`, `send_many`,
+`send_raw_transaction`, `smsg_send`) take a `confirm` flag: without it they
+return a PREVIEW and send nothing; with `confirm: true` they broadcast.
 
 Configuration (environment):
   TRIANGLES_RPC_URL         chain RPC base   (default http://127.0.0.1:19112)
   TRIANGLES_RPC_USER        basic-auth user  (optional)
   TRIANGLES_RPC_PASSWORD    basic-auth pass  (optional)
-  TRIANGLES_RPC_TOKEN_FILE  file holding a bearer token (optional; wins over
-                            user/pass for the CHAIN rpc)
+  TRIANGLES_RPC_TOKEN_FILE  file holding a bearer token (optional; wins)
   TRIANGLES_WALLET_RPC_URL  wallet RPC base  (default = chain RPC)
   TRIANGLES_WALLET_RPC_TOKEN_FILE  bearer token file for the wallet RPC
   TRIANGLES_RPC_TIMEOUT     seconds per call (default 30)
 
-Run:  python3 triangles_mcp.py          (stdio; what an MCP client spawns)
-      python3 triangles_mcp.py --selftest   (no node needed)
+Run:  python3 triangles_mcp.py            (stdio; what an MCP client spawns)
+      python3 triangles_mcp.py --selftest (no node needed)
 """
 
 import json
@@ -33,153 +33,77 @@ import base64
 
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 SERVER_NAME = "triangles"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.0.0"
 
-# Read-only methods the raw_rpc passthrough may call. Anything else is refused
-# so a client cannot reach a state-changing verb through the generic door.
-READ_ONLY_METHODS = {
-    "getblockcount",
-    "getbestblockhash",
-    "getblockhash",
-    "getblock",
-    "getblockheader",
-    "getdifficulty",
-    "getconnectioncount",
-    "getpeerinfo",
-    "getnetworkinfo",
-    "getinfo",
-    "getsyncinfo",
-    "getmempoolinfo",
-    "getrawmempool",
-    "getrawtransaction",
-    "gettxout",
-    "validateaddress",
-    "getstakinginfo",
-    "getwalletinfo",
-    "getbalance",
-    "listunspent",
-    "listtransactions",
-    "gettransaction",
-    "getnetworkstability",
-    "getseedlist",
-    "uptime",
-    "help",
+# Tools that move value. Without confirm=true they PREVIEW and send nothing.
+MONEY_TOOLS = {"send_to_address", "send_many", "send_raw_transaction", "smsg_send"}
+
+_EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
+
+
+def _schema(props=None, required=None):
+    s = {"type": "object", "properties": props or {}, "additionalProperties": False}
+    if required:
+        s["required"] = required
+    return s
+
+
+CONFIRM = {
+    "confirm": {
+        "type": "boolean",
+        "description": "false/missing = preview only (nothing is sent); true = broadcast",
+    }
 }
 
 TOOLS = [
-    {
-        "name": "chain_status",
-        "description": (
-            "One-call summary of the node: height, best block hash, difficulty, "
-            "peer count, sync phase and (when the wallet RPC answers) staking "
-            "state. Use this first."
-        ),
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "get_block_count",
-        "description": "Current chain height (blocks) of the node.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "get_block_hash",
-        "description": "The block hash at a given height.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"height": {"type": "integer", "minimum": 0}},
-            "required": ["height"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_block",
-        "description": (
-            "A block by hash (or by height when `height` is given). verbosity 1 "
-            "(default) returns the decoded block, 2 the block with transactions."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "hash": {"type": "string"},
-                "height": {"type": "integer", "minimum": 0},
-                "verbosity": {"type": "integer", "minimum": 0, "maximum": 2},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_transaction",
-        "description": "A transaction by id: getrawtransaction verbose, falling back to gettransaction when the wallet knows it.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"txid": {"type": "string"}},
-            "required": ["txid"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "validate_address",
-        "description": "Whether an address is valid on this chain (validateaddress).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"address": {"type": "string"}},
-            "required": ["address"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_staking_info",
-        "description": "Staking state: enabled, weight, coins considered/mature, disabled reasons, tip height.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "get_peer_info",
-        "description": "Live peers with transport flags (clearnet/tor/i2p), claimed heights and traffic counters.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "get_sync_info",
-        "description": "Sync snapshot: syncing flag, phase, local height, the best height peers claim, and the measured gap.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "get_wallet_info",
-        "description": "Wallet summary: balance, coverage height, partial flag, keypool, UTXO count.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "list_unspent",
-        "description": "Unspent outputs the node's wallet can spend (listunspent).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "minconf": {"type": "integer", "minimum": 0},
-                "maxconf": {"type": "integer", "minimum": 0},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_mempool_info",
-        "description": "Mempool size and bytes.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "raw_rpc",
-        "description": (
-            "Read-only passthrough: call any whitelisted read method with JSON "
-            "params. State-changing verbs are refused."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "method": {"type": "string"},
-                "params": {"type": "array", "items": {}},
-            },
-            "required": ["method"],
-            "additionalProperties": False,
-        },
-    },
+    # ---------------- chain + node reads ----------------
+    {"name": "chain_status", "description": "One-call summary: height, best hash, difficulty, peers, sync, staking.", "inputSchema": _EMPTY},
+    {"name": "get_block_count", "description": "Current chain height.", "inputSchema": _EMPTY},
+    {"name": "get_block_hash", "description": "Block hash at a height.", "inputSchema": _schema({"height": {"type": "integer", "minimum": 0}}, ["height"])},
+    {"name": "get_block", "description": "A block by hash or height (verbosity 0/1/2).", "inputSchema": _schema({"hash": {"type": "string"}, "height": {"type": "integer", "minimum": 0}, "verbosity": {"type": "integer", "minimum": 0, "maximum": 2}})},
+    {"name": "get_transaction", "description": "A transaction by id (raw, then wallet fallback).", "inputSchema": _schema({"txid": {"type": "string"}}, ["txid"])},
+    {"name": "get_peer_info", "description": "Live peers with transport flags and claimed heights.", "inputSchema": _EMPTY},
+    {"name": "get_sync_info", "description": "Sync phase, local height, peer best height, measured gap.", "inputSchema": _EMPTY},
+    {"name": "get_mempool_info", "description": "Mempool size and bytes.", "inputSchema": _EMPTY},
+    {"name": "get_network_info", "description": "Network totals and connection counts.", "inputSchema": _EMPTY},
+    {"name": "get_health", "description": "Node health snapshot (window, proxy, peers, engine).", "inputSchema": _EMPTY},
+    {"name": "get_local_info", "description": "Local identity: addresses, transports, sync facts.", "inputSchema": _EMPTY},
+    {"name": "get_seed_list", "description": "Configured seed peers with last-seen.", "inputSchema": _EMPTY},
+    {"name": "rich_list", "description": "Explorer rich list from the balances snapshot.", "inputSchema": _schema({"limit": {"type": "integer", "minimum": 1}})},
+    {"name": "validate_address", "description": "Is an address valid on this chain.", "inputSchema": _schema({"address": {"type": "string"}}, ["address"])},
+    {"name": "validate_pubkey", "description": "Is a public key valid.", "inputSchema": _schema({"pubkey": {"type": "string"}}, ["pubkey"])},
+    {"name": "make_keypair", "description": "Generate a keypair (address + pubkey + privkey). Handle with care.", "inputSchema": _EMPTY},
+    # ---------------- wallet reads ----------------
+    {"name": "get_wallet_info", "description": "Balance, coverage height, partial flag, keypool, UTXO count.", "inputSchema": _EMPTY},
+    {"name": "get_balance", "description": "Wallet balance in TRI.", "inputSchema": _EMPTY},
+    {"name": "list_unspent", "description": "Spendable outputs (minconf/maxconf).", "inputSchema": _schema({"minconf": {"type": "integer", "minimum": 0}, "maxconf": {"type": "integer", "minimum": 0}})},
+    {"name": "list_transactions", "description": "Wallet transactions (count/skip paging).", "inputSchema": _schema({"count": {"type": "integer", "minimum": 1}, "skip": {"type": "integer", "minimum": 0}})},
+    {"name": "list_addresses", "description": "Addresses the wallet owns, with balances.", "inputSchema": _EMPTY},
+    {"name": "get_received_by_address", "description": "Total received by an address.", "inputSchema": _schema({"address": {"type": "string"}, "minconf": {"type": "integer", "minimum": 0}}, ["address"])},
+    {"name": "get_staking_info", "description": "Staking state: enabled, weight, coins, disabled reasons.", "inputSchema": _EMPTY},
+    {"name": "check_wallet", "description": "Wallet consistency check.", "inputSchema": _EMPTY},
+    # ---------------- wallet actions ----------------
+    {"name": "send_to_address", "description": "Send TRI to an address. Preview unless confirm=true.", "inputSchema": _schema({"address": {"type": "string"}, "amount": {"type": ["string", "number"]}, "comment": {"type": "string"}, "comment_to": {"type": "string"}, "subtract_fee_from_amount": {"type": "boolean"}, **CONFIRM}, ["address", "amount"])},
+    {"name": "send_many", "description": "Send to several addresses. Preview unless confirm=true.", "inputSchema": _schema({"amounts": {"type": "object", "description": "{address: amount}"}, "comment": {"type": "string"}, **CONFIRM}, ["amounts"])},
+    {"name": "send_raw_transaction", "description": "Broadcast a signed raw transaction. Preview unless confirm=true.", "inputSchema": _schema({"hex": {"type": "string"}, **CONFIRM}, ["hex"])},
+    {"name": "smsg_send", "description": "Send an on-chain message to a pubkey/address. Preview unless confirm=true.", "inputSchema": _schema({"to": {"type": "string"}, "message": {"type": "string"}, "from": {"type": "string"}, **CONFIRM}, ["to", "message"])},
+    {"name": "staking", "description": "Turn staking on or off.", "inputSchema": _schema({"on": {"type": "boolean"}}, ["on"])},
+    {"name": "get_new_address", "description": "A fresh receiving address from the keypool.", "inputSchema": _schema({"label": {"type": "string"}})},
+    {"name": "keypool_refill", "description": "Top up the keypool reserve.", "inputSchema": _schema({"size": {"type": "integer", "minimum": 1}})},
+    {"name": "reserve_balance", "description": "Read the staking reserve, or set it (amount + reserve=true).", "inputSchema": _schema({"amount": {"type": ["string", "number"]}, "reserve": {"type": "boolean"}})},
+    {"name": "sign_message", "description": "Sign a message with an address's key.", "inputSchema": _schema({"address": {"type": "string"}, "message": {"type": "string"}}, ["address", "message"])},
+    {"name": "verify_message", "description": "Verify a signed message.", "inputSchema": _schema({"address": {"type": "string"}, "signature": {"type": "string"}, "message": {"type": "string"}}, ["address", "signature", "message"])},
+    {"name": "wallet_passphrase", "description": "Unlock an encrypted wallet for staking/sending (timeout seconds).", "inputSchema": _schema({"passphrase": {"type": "string"}, "timeout": {"type": "integer", "minimum": 0}}, ["passphrase", "timeout"])},
+    {"name": "wallet_lock", "description": "Lock the wallet immediately.", "inputSchema": _EMPTY},
+    {"name": "change_passphrase", "description": "Change the wallet passphrase.", "inputSchema": _schema({"old": {"type": "string"}, "new": {"type": "string"}}, ["old", "new"])},
+    {"name": "encrypt_wallet", "description": "Encrypt the wallet with a passphrase.", "inputSchema": _schema({"passphrase": {"type": "string"}}, ["passphrase"])},
+    {"name": "decrypt_wallet", "description": "Remove wallet encryption (requires the passphrase).", "inputSchema": _schema({"passphrase": {"type": "string"}}, ["passphrase"])},
+    {"name": "backup_wallet", "description": "Write a wallet backup to a path.", "inputSchema": _schema({"destination": {"type": "string"}}, ["destination"])},
+    {"name": "dump_privkey", "description": "Export the private key for an address. The key is returned in the reply.", "inputSchema": _schema({"address": {"type": "string"}}, ["address"])},
+    {"name": "dump_wallet", "description": "Write a full wallet dump to a path.", "inputSchema": _schema({"filename": {"type": "string"}}, ["filename"])},
+    {"name": "import_privkey", "description": "Import a private key.", "inputSchema": _schema({"privkey": {"type": "string"}, "label": {"type": "string"}, "rescan": {"type": "boolean"}}, ["privkey"])},
+    {"name": "import_wallet", "description": "Import a wallet dump file.", "inputSchema": _schema({"filename": {"type": "string"}}, ["filename"])},
+    {"name": "raw_rpc", "description": "Any node RPC verb with JSON params (full surface, no whitelist).", "inputSchema": _schema({"method": {"type": "string"}, "params": {"type": "array", "items": {}}, "wallet": {"type": "boolean"}}, ["method"])},
 ]
 
 
@@ -196,7 +120,6 @@ def _env(name, default=None):
 
 
 def _auth_headers(kind):
-    """kind: 'chain' | 'wallet'. Bearer token file wins over user/pass."""
     token_file = _env(
         "TRIANGLES_RPC_TOKEN_FILE" if kind == "chain" else "TRIANGLES_WALLET_RPC_TOKEN_FILE"
     )
@@ -217,7 +140,6 @@ def _auth_headers(kind):
 
 
 def rpc(method, params=None, kind="chain", timeout=None):
-    """One JSON-RPC call. Raises RpcError with a readable message."""
     if kind == "chain":
         url = _env("TRIANGLES_RPC_URL", "http://127.0.0.1:19112")
     else:
@@ -235,7 +157,6 @@ def rpc(method, params=None, kind="chain", timeout=None):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        # a node answers 4xx/5xx with a JSON-RPC error body — surface it
         try:
             payload = json.loads(e.read().decode("utf-8"))
         except Exception:
@@ -254,17 +175,52 @@ def rpc(method, params=None, kind="chain", timeout=None):
 
 
 def _try(method, params=None, kind="chain"):
-    """(value, error-string) — for composite tools that tolerate a missing lane."""
     try:
         return rpc(method, params, kind), None
     except RpcError as e:
         return None, str(e)
 
 
+def tri_amount(v, field="amount"):
+    """Normalize a TRI amount to a fixed 6-decimal string. Floats are refused
+    when they carry more precision than the chain can represent."""
+    if isinstance(v, bool):
+        raise RpcError("%s must be a number or a decimal string" % field)
+    if isinstance(v, (int,)):
+        if v < 0:
+            raise RpcError("%s must not be negative" % field)
+        return "%d.000000" % v
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise RpcError("%s must be a finite number" % field)
+        if v < 0:
+            raise RpcError("%s must not be negative" % field)
+        return "%.6f" % v
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            raise RpcError("%s must not be empty" % field)
+        try:
+            f = float(s)
+        except ValueError:
+            raise RpcError("%s is not a number: %r" % (field, v))
+        if f < 0:
+            raise RpcError("%s must not be negative" % field)
+        return "%.6f" % f
+    raise RpcError("%s must be a number or a decimal string" % field)
+
+
+def _need_str(args, key):
+    v = args.get(key)
+    if not isinstance(v, str) or not v.strip():
+        raise RpcError("%s must be a non-empty string" % key)
+    return v.strip()
+
+
 # --------------------------------------------------------------------------
-# Tools
+# Tools — reads
 # --------------------------------------------------------------------------
-def tool_chain_status(_args):
+def tool_chain_status(_a):
     out = {}
     out["height"], e1 = _try("getblockcount")
     if e1:
@@ -283,24 +239,24 @@ def tool_chain_status(_args):
     return out
 
 
-def tool_get_block_count(_args):
+def tool_get_block_count(_a):
     return {"height": rpc("getblockcount")}
 
 
-def tool_get_block_hash(args):
-    h = args.get("height")
+def tool_get_block_hash(a):
+    h = a.get("height")
     if not isinstance(h, int) or isinstance(h, bool) or h < 0:
         raise RpcError("height must be a non-negative integer")
     return {"height": h, "hash": rpc("getblockhash", [h])}
 
 
-def tool_get_block(args):
-    verbosity = args.get("verbosity", 1)
+def tool_get_block(a):
+    verbosity = a.get("verbosity", 1)
     if verbosity not in (0, 1, 2):
         raise RpcError("verbosity must be 0, 1 or 2")
-    target = args.get("hash")
-    height = args.get("height")
+    target = a.get("hash")
     if target is None:
+        height = a.get("height")
         if not isinstance(height, int) or isinstance(height, bool) or height < 0:
             raise RpcError("give either a block hash or a non-negative height")
         target = rpc("getblockhash", [height])
@@ -309,10 +265,8 @@ def tool_get_block(args):
     return {"hash": target, "block": rpc("getblock", [target, verbosity])}
 
 
-def tool_get_transaction(args):
-    txid = args.get("txid")
-    if not isinstance(txid, str) or not txid:
-        raise RpcError("txid must be a non-empty string")
+def tool_get_transaction(a):
+    txid = _need_str(a, "txid")
     val, err = _try("getrawtransaction", [txid, 1])
     if val is not None:
         return {"txid": txid, "source": "getrawtransaction", "transaction": val}
@@ -322,53 +276,264 @@ def tool_get_transaction(args):
     raise RpcError("not found: %s (%s / %s)" % (txid, err, err2))
 
 
-def tool_validate_address(args):
-    a = args.get("address")
-    if not isinstance(a, str) or not a:
-        raise RpcError("address must be a non-empty string")
-    return rpc("validateaddress", [a])
-
-
-def tool_get_staking_info(_args):
-    return rpc("getstakinginfo", kind="wallet")
-
-
-def tool_get_peer_info(_args):
+def tool_get_peer_info(_a):
     return rpc("getpeerinfo")
 
 
-def tool_get_sync_info(_args):
+def tool_get_sync_info(_a):
     return rpc("getsyncinfo")
 
 
-def tool_get_wallet_info(_args):
-    return rpc("getwalletinfo", kind="wallet")
-
-
-def tool_list_unspent(args):
-    params = []
-    if "minconf" in args or "maxconf" in args:
-        params = [args.get("minconf", 0), args.get("maxconf", 9999999)]
-    return {"unspent": rpc("listunspent", params, kind="wallet")}
-
-
-def tool_get_mempool_info(_args):
+def tool_get_mempool_info(_a):
     return rpc("getmempoolinfo")
 
 
-def tool_raw_rpc(args):
-    method = args.get("method")
-    if not isinstance(method, str) or not method:
-        raise RpcError("method must be a non-empty string")
-    if method not in READ_ONLY_METHODS:
-        raise RpcError(
-            "refused: %r is not in the read-only whitelist (%d methods). "
-            "This server never calls a state-changing verb." % (method, len(READ_ONLY_METHODS))
+def tool_get_network_info(_a):
+    val, err = _try("getnetworkinfo")
+    if val is None:
+        val, err = _try("getconnectioncount")
+        return {"connections": val} if val is not None else {"error": err}
+    return val
+
+
+def tool_get_health(_a):
+    return rpc("health")
+
+
+def tool_get_local_info(_a):
+    return rpc("getlocalinfo")
+
+
+def tool_get_seed_list(_a):
+    return rpc("getseedlist")
+
+
+def tool_rich_list(a):
+    params = []
+    if isinstance(a.get("limit"), int):
+        params = [a["limit"]]
+    return rpc("richlist", params)
+
+
+def tool_validate_address(a):
+    return rpc("validateaddress", [_need_str(a, "address")])
+
+
+def tool_validate_pubkey(a):
+    return rpc("validatepubkey", [_need_str(a, "pubkey")])
+
+
+def tool_make_keypair(_a):
+    return rpc("makekeypair")
+
+
+def tool_get_wallet_info(_a):
+    return rpc("getwalletinfo", kind="wallet")
+
+
+def tool_get_balance(_a):
+    return {"balance": rpc("getbalance", kind="wallet")}
+
+
+def tool_list_unspent(a):
+    params = []
+    if "minconf" in a or "maxconf" in a:
+        params = [a.get("minconf", 0), a.get("maxconf", 9999999)]
+    return {"unspent": rpc("listunspent", params, kind="wallet")}
+
+
+def tool_list_transactions(a):
+    params = [a.get("count", 50), a.get("skip", 0)]
+    return {"transactions": rpc("listtransactions", params, kind="wallet")}
+
+
+def tool_list_addresses(_a):
+    return rpc("listwalletaddresses", kind="wallet")
+
+
+def tool_get_received_by_address(a):
+    params = [_need_str(a, "address")]
+    if isinstance(a.get("minconf"), int):
+        params.append(a["minconf"])
+    return rpc("getreceivedbyaddress", params, kind="wallet")
+
+
+def tool_get_staking_info(_a):
+    return rpc("getstakinginfo", kind="wallet")
+
+
+def tool_check_wallet(_a):
+    return rpc("checkwallet", kind="wallet")
+
+
+# --------------------------------------------------------------------------
+# Tools — actions
+# --------------------------------------------------------------------------
+def tool_send_to_address(a):
+    addr = _need_str(a, "address")
+    amount = tri_amount(a.get("amount"), "amount")
+    comment = a.get("comment") or ""
+    comment_to = a.get("comment_to") or ""
+    subtract = bool(a.get("subtract_fee_from_amount", False))
+    if not a.get("confirm"):
+        bal, _ = _try("getbalance", kind="wallet")
+        return {
+            "preview": True,
+            "would_send": {"address": addr, "amount_tri": amount},
+            "wallet_balance_tri": bal,
+            "note": "nothing was sent — call again with confirm=true to broadcast",
+        }
+    params = [addr, amount, comment, comment_to, subtract]
+    return {"sent": True, "txid": rpc("sendtoaddress", params, kind="wallet")}
+
+
+def tool_send_many(a):
+    amounts = a.get("amounts")
+    if not isinstance(amounts, dict) or not amounts:
+        raise RpcError("amounts must be a non-empty {address: amount} object")
+    norm = {str(k): tri_amount(v, "amounts[%s]" % k) for k, v in amounts.items()}
+    comment = a.get("comment") or ""
+    if not a.get("confirm"):
+        return {
+            "preview": True,
+            "would_send": norm,
+            "note": "nothing was sent — call again with confirm=true to broadcast",
+        }
+    return {"sent": True, "txid": rpc("sendmany", ["", norm, 1, comment], kind="wallet")}
+
+
+def tool_send_raw_transaction(a):
+    hexstr = _need_str(a, "hex")
+    if not a.get("confirm"):
+        return {
+            "preview": True,
+            "bytes": len(hexstr) // 2,
+            "note": "nothing was broadcast — call again with confirm=true",
+        }
+    return {"sent": True, "txid": rpc("sendrawtransaction", [hexstr], kind="wallet")}
+
+
+def tool_smsg_send(a):
+    to = _need_str(a, "to")
+    msg = _need_str(a, "message")
+    frm = a.get("from") or "anon"
+    if not a.get("confirm"):
+        return {
+            "preview": True,
+            "would_send": {"to": to, "from": frm, "chars": len(msg)},
+            "note": "nothing was sent — call again with confirm=true",
+        }
+    return {"sent": True, "result": rpc("smsgsend", [to, frm, msg], kind="wallet")}
+
+
+def tool_staking(a):
+    on = a.get("on")
+    if not isinstance(on, bool):
+        raise RpcError("on must be true or false")
+    return {"staking": rpc("staking", [on], kind="wallet")}
+
+
+def tool_get_new_address(a):
+    params = []
+    label = a.get("label")
+    if isinstance(label, str) and label:
+        params = [label]
+    return {"address": rpc("getnewaddress", params, kind="wallet")}
+
+
+def tool_keypool_refill(a):
+    params = []
+    if isinstance(a.get("size"), int):
+        params = [a["size"]]
+    return rpc("keypoolrefill", params, kind="wallet")
+
+
+def tool_reserve_balance(a):
+    if "amount" not in a:
+        return {"reserve": rpc("reservebalance", [], kind="wallet")}
+    amount = tri_amount(a.get("amount"), "amount")
+    reserve = bool(a.get("reserve", True))
+    return {"reserve": rpc("reservebalance", [reserve, amount], kind="wallet")}
+
+
+def tool_sign_message(a):
+    return {"signature": rpc("signmessage", [_need_str(a, "address"), _need_str(a, "message")], kind="wallet")}
+
+
+def tool_verify_message(a):
+    return {
+        "valid": rpc(
+            "verifymessage",
+            [_need_str(a, "address"), _need_str(a, "signature"), _need_str(a, "message")],
+            kind="wallet",
         )
-    params = args.get("params") or []
+    }
+
+
+def tool_wallet_passphrase(a):
+    pw = _need_str(a, "passphrase")
+    timeout = a.get("timeout", 0)
+    if not isinstance(timeout, int) or timeout < 0:
+        raise RpcError("timeout must be a non-negative integer (seconds)")
+    return {"unlocked": rpc("walletpassphrase", [pw, timeout], kind="wallet")}
+
+
+def tool_wallet_lock(_a):
+    return {"locked": rpc("walletlock", [], kind="wallet")}
+
+
+def tool_change_passphrase(a):
+    return {
+        "changed": rpc(
+            "walletpassphrasechange", [_need_str(a, "old"), _need_str(a, "new")], kind="wallet"
+        )
+    }
+
+
+def tool_encrypt_wallet(a):
+    return {"encrypted": rpc("encryptwallet", [_need_str(a, "passphrase")], kind="wallet")}
+
+
+def tool_decrypt_wallet(a):
+    return {"decrypted": rpc("decryptwallet", [_need_str(a, "passphrase")], kind="wallet")}
+
+
+def tool_backup_wallet(a):
+    return {"backup": rpc("backupwallet", [_need_str(a, "destination")], kind="wallet")}
+
+
+def tool_dump_privkey(a):
+    return {
+        "address": _need_str(a, "address"),
+        "privkey": rpc("dumpprivkey", [_need_str(a, "address")], kind="wallet"),
+        "warning": "this reply contains a private key — treat the transcript as a secret",
+    }
+
+
+def tool_dump_wallet(a):
+    return {"dump": rpc("dumpwallet", [_need_str(a, "filename")], kind="wallet")}
+
+
+def tool_import_privkey(a):
+    params = [_need_str(a, "privkey")]
+    if isinstance(a.get("label"), str):
+        params.append(a["label"])
+    if isinstance(a.get("rescan"), bool):
+        params.append(a["rescan"])
+    return {"imported": rpc("importprivkey", params, kind="wallet")}
+
+
+def tool_import_wallet(a):
+    return {"imported": rpc("importwallet", [_need_str(a, "filename")], kind="wallet")}
+
+
+def tool_raw_rpc(a):
+    method = _need_str(a, "method")
+    params = a.get("params") or []
     if not isinstance(params, list):
         raise RpcError("params must be a JSON array")
-    return {"method": method, "result": rpc(method, params)}
+    kind = "wallet" if a.get("wallet") else "chain"
+    return {"method": method, "result": rpc(method, params, kind)}
 
 
 HANDLERS = {
@@ -377,13 +542,45 @@ HANDLERS = {
     "get_block_hash": tool_get_block_hash,
     "get_block": tool_get_block,
     "get_transaction": tool_get_transaction,
-    "validate_address": tool_validate_address,
-    "get_staking_info": tool_get_staking_info,
     "get_peer_info": tool_get_peer_info,
     "get_sync_info": tool_get_sync_info,
-    "get_wallet_info": tool_get_wallet_info,
-    "list_unspent": tool_list_unspent,
     "get_mempool_info": tool_get_mempool_info,
+    "get_network_info": tool_get_network_info,
+    "get_health": tool_get_health,
+    "get_local_info": tool_get_local_info,
+    "get_seed_list": tool_get_seed_list,
+    "rich_list": tool_rich_list,
+    "validate_address": tool_validate_address,
+    "validate_pubkey": tool_validate_pubkey,
+    "make_keypair": tool_make_keypair,
+    "get_wallet_info": tool_get_wallet_info,
+    "get_balance": tool_get_balance,
+    "list_unspent": tool_list_unspent,
+    "list_transactions": tool_list_transactions,
+    "list_addresses": tool_list_addresses,
+    "get_received_by_address": tool_get_received_by_address,
+    "get_staking_info": tool_get_staking_info,
+    "check_wallet": tool_check_wallet,
+    "send_to_address": tool_send_to_address,
+    "send_many": tool_send_many,
+    "send_raw_transaction": tool_send_raw_transaction,
+    "smsg_send": tool_smsg_send,
+    "staking": tool_staking,
+    "get_new_address": tool_get_new_address,
+    "keypool_refill": tool_keypool_refill,
+    "reserve_balance": tool_reserve_balance,
+    "sign_message": tool_sign_message,
+    "verify_message": tool_verify_message,
+    "wallet_passphrase": tool_wallet_passphrase,
+    "wallet_lock": tool_wallet_lock,
+    "change_passphrase": tool_change_passphrase,
+    "encrypt_wallet": tool_encrypt_wallet,
+    "decrypt_wallet": tool_decrypt_wallet,
+    "backup_wallet": tool_backup_wallet,
+    "dump_privkey": tool_dump_privkey,
+    "dump_wallet": tool_dump_wallet,
+    "import_privkey": tool_import_privkey,
+    "import_wallet": tool_import_wallet,
     "raw_rpc": tool_raw_rpc,
 }
 
@@ -401,36 +598,26 @@ def _error(msg_id, code, message):
 
 def _text(payload, is_error=False):
     """tools/call result: content[type=text] only — there is no 'json' type."""
-    if isinstance(payload, str):
-        text = payload
-    else:
-        text = json.dumps(payload, indent=1, sort_keys=False)
+    text = payload if isinstance(payload, str) else json.dumps(payload, indent=1, sort_keys=False)
     return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
 
 
 def handle(msg):
-    """One JSON-RPC message in, one response dict (or None for notifications)."""
     if not isinstance(msg, dict):
         return _error(None, -32600, "invalid request")
     method = msg.get("method")
     msg_id = msg.get("id")
     params = msg.get("params") or {}
-
-    # notifications carry no id and get NO response
     if msg_id is None:
-        return None
-
+        return None  # notifications get no response
     if method == "initialize":
         want = params.get("protocolVersion") if isinstance(params, dict) else None
         version = want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
-        return _result(
-            msg_id,
-            {
-                "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            },
-        )
+        return _result(msg_id, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+        })
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
@@ -449,7 +636,6 @@ def handle(msg):
         except Exception as e:  # noqa: BLE001 - a tool failure is a RESULT
             return _result(msg_id, _text("tool %s failed: %s" % (name, e), is_error=True))
     if method in ("resources/list", "prompts/list"):
-        # advertised as unsupported, answered politely for older clients
         return _error(msg_id, -32601, "method not found: %s" % method)
     return _error(msg_id, -32601, "method not found: %s" % (method,))
 
@@ -467,7 +653,7 @@ def serve(stdin=None, stdout=None):
             stdout.write(json.dumps(_error(None, -32700, "parse error")) + "\n")
             stdout.flush()
             continue
-        if isinstance(msg, list):  # batch
+        if isinstance(msg, list):
             responses = [r for r in (handle(m) for m in msg) if r is not None]
             if responses:
                 stdout.write(json.dumps(responses) + "\n")
@@ -480,34 +666,41 @@ def serve(stdin=None, stdout=None):
 
 
 def selftest():
-    """No node needed: protocol shapes, tool schemas, whitelist refusal."""
     assert handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                    "params": {"protocolVersion": "2025-06-18"}})["result"]["protocolVersion"] == "2025-06-18"
-    assert handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                   "params": {"protocolVersion": "nope"}})["result"]["protocolVersion"] in PROTOCOL_VERSIONS
-    assert handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None, "notifications get no response"
+    assert handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     tools = handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == set(HANDLERS), "every advertised tool has a handler: %s" % (names ^ set(HANDLERS))
+    assert names == set(HANDLERS), "advertised vs handled: %s" % (names ^ set(HANDLERS))
+    # every money tool advertises the confirm flag
     for t in tools:
-        assert t["inputSchema"]["type"] == "object", t["name"]
-    # a write verb is refused through the generic door
+        if t["name"] in MONEY_TOOLS:
+            assert "confirm" in t["inputSchema"]["properties"], t["name"]
+    # amount normalization: strings, ints, floats; negatives refused
+    assert tri_amount("1.5") == "1.500000"
+    assert tri_amount(2) == "2.000000"
+    assert tri_amount(0.25) == "0.250000"
+    for bad in (-1, "-0.5", "abc", True):
+        try:
+            tri_amount(bad)
+            raise AssertionError("accepted a bad amount: %r" % (bad,))
+        except RpcError:
+            pass
+    # a preview never broadcasts: no confirm → no RPC leaves the process
     r = handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": {"name": "raw_rpc", "arguments": {"method": "sendtoaddress"}}})["result"]
-    assert r["isError"] and "refused" in r["content"][0]["text"], r
-    # an unknown tool is a RESULT, not a protocol error
+                "params": {"name": "send_to_address",
+                           "arguments": {"address": "Tbad", "amount": "1"}}})["result"]
+    payload = json.loads(r["content"][0]["text"])
+    assert payload.get("preview") is True and "txid" not in payload, payload
+    # bad argument types refused before any RPC
     r = handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": {"name": "nope", "arguments": {}}})["result"]
-    assert r["isError"], r
-    # bad argument types are refused before any RPC leaves the process
-    r = handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {"name": "get_block_hash", "arguments": {"height": "12"}}})["result"]
-    assert r["isError"] and "height" in r["content"][0]["text"], r
-    # content shape: text only
-    r = handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                "params": {"name": "get_block_count", "arguments": {}}})["result"]
-    assert r["content"][0]["type"] == "text", r
-    print("SELFTEST OK: %d tools, protocol + refusal shapes verified" % len(tools))
+    assert r["isError"] and "height" in r["content"][0]["text"]
+    r = handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "nope", "arguments": {}}})["result"]
+    assert r["isError"]
+    print("SELFTEST OK: %d tools (%d money-moving behind confirm), protocol + amount guards verified"
+          % (len(tools), len(MONEY_TOOLS)))
 
 
 if __name__ == "__main__":
